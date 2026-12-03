@@ -316,6 +316,11 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         const seq = ++formSequence;
         root.dataset.formId = String(seq);
         root.innerHTML = `<label class="auto-rewrite-setting-toggle"><span><b>首轮完成后自动重写</b></span><input type="checkbox" data-auto></label>
+            <div class="auto-rewrite-cancel-rules">
+                <label class="auto-rewrite-label" for="auto-rewrite-cancel-regex-${seq}"><span>取消自动重写正则</span>
+                <textarea id="auto-rewrite-cancel-regex-${seq}" rows="3" autocomplete="off" spellcheck="false" data-cancel-regex aria-describedby="auto-rewrite-cancel-regex-${seq}-help" placeholder="503|429"></textarea></label>
+                <p class="auto-rewrite-note" id="auto-rewrite-cancel-regex-${seq}-help">每行一条，仅在自动重写时生效：首版正文命中任意一条有效正则，本次自动重写跳过并直接交付初版。支持 /pattern/flags 写法，空白行与非法正则会自动忽略。</p>
+            </div>
             <section class="auto-rewrite-preset-card" aria-label="写作预设">
                 <h4>写作预设</h4>
                 <div class="auto-rewrite-preset-grid">
@@ -350,6 +355,10 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                 </details>
             <p class="auto-rewrite-status" data-status role="status"></p>`;
         root.querySelector('[data-auto]').addEventListener('change', event => { onAuto(event.target.checked); sync(); refresh(); });
+        const cancelRegexInput = root.querySelector('[data-cancel-regex]');
+        cancelRegexInput.addEventListener('input', () => {
+            onRoute({ cancelRegexes: cancelRegexInput.value.split('\n').map(line => line.trim()).filter(Boolean) });
+        });
         root.querySelector('[data-feedback-library-placeholder]').replaceWith(library.summary());
 
         const openBtnMenu = (btn, onPick, box = btn, opts = {}) => {
@@ -454,6 +463,8 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         for (const root of forms) {
             const seq = root.dataset.formId;
             root.querySelector('[data-auto]').checked = settings.auto;
+            const cancelRegexInput = root.querySelector('[data-cancel-regex]');
+            if (document.activeElement !== cancelRegexInput) cancelRegexInput.value = (settings.cancelRegexes ?? []).join('\n');
 
             const names = Array.from(document.querySelectorAll('#settings_preset_openai option'), option => option.text);
             for (const btn of root.querySelectorAll('[data-round-preset]')) {

@@ -348,8 +348,10 @@ button.auto-rewrite-combo-btn.is-loading { opacity: 1; color: #d5cbff; }
 .auto-rewrite-label { display: flex; flex-direction: column; gap: 6px; margin: 0; font-size: .84em; }
 .auto-rewrite-controls textarea { width: 100%; min-height: 96px; box-sizing: border-box; margin: 0; padding: 8px 10px; border-radius: 10px; resize: vertical; font: inherit; font-size: .92em; line-height: 1.55; }
 .auto-rewrite-note { margin: 0; opacity: .55; font-size: .74em; line-height: 1.45; }
+.auto-rewrite-cancel-rules { display: flex; flex-direction: column; gap: 4px; }
+.auto-rewrite-cancel-rules textarea { min-height: 72px; }
 .auto-rewrite-status { margin: 0; opacity: .8; font-size: .76em; line-height: 1.4; }
-.auto-rewrite-actions button:focus-visible, .auto-rewrite-controls input:not(.auto-rewrite-combo input):not(.auto-rewrite-menu-search input):focus-visible, .auto-rewrite-dialog button:focus-visible { outline: 2px solid #b6a4f8; outline-offset: 3px; }
+.auto-rewrite-actions button:focus-visible, .auto-rewrite-controls input:not(.auto-rewrite-combo input):not(.auto-rewrite-menu-search input):focus-visible, .auto-rewrite-controls textarea:focus-visible, .auto-rewrite-dialog button:focus-visible { outline: 2px solid #b6a4f8; outline-offset: 3px; }
 @media (max-width: 640px) {
     #chat > .mes > .auto-rewrite-actions {
         padding: 0 66px 0 46px;
