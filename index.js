@@ -661,7 +661,6 @@ async function interceptAuto(attempt) {
         abort: new AbortController(), notice: beginNotice(), quickUsedText: quickText,
         timing: { startedAt: Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
     job.cancelPromise = new Promise(resolve => { job.cancelWait = resolve; });
-    job.delivery = new Promise(resolve => { job.deliver = resolve; });
     running = job;
     setStatus('正在自动重写');
     try {
@@ -705,9 +704,6 @@ async function interceptAuto(attempt) {
         if (running === job) running = null;
         ui?.sync();
         ui?.refresh();
-        // A quiet request may emit GENERATION_ENDED before returning. Its first
-        // listener waits for this release so all later listeners see the outcome.
-        job.deliver?.();
     }
 }
 
@@ -810,12 +806,12 @@ export function enable() {
         // after the intercept settles and can only see the final text.
         await interceptAuto({ key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 });
     }, true);
-    subscribe(events.GENERATION_ENDED, async () => {
-        const job = running;
-        if (job?.intercept && job.generating && !job.generationFinished) await job.delivery;
+    // Never hold GENERATION_ENDED: a host may await it inside the quiet request,
+    // while the rewrite can only finish after that request returns.
+    subscribe(events.GENERATION_ENDED, () => {
         if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh();
-    }, true);
+    });
     subscribe(events.MESSAGE_SWIPED, async id => {
         const ctx = getContext();
         if (running || Number(id) !== ctx.chat.length - 1) return;

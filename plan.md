@@ -50,7 +50,7 @@
 
 ## 实现说明与验证记录
 
-- 自动路径使用首位 `MESSAGE_RECEIVED` 监听器持有初版，以 quiet 请求生成重写稿，并在放行同一事件前原子替换消息；非流式内部 `GENERATION_ENDED` 会等待提交结果。
+- 自动路径使用首位 `MESSAGE_RECEIVED` 监听器持有初版，以 quiet 请求生成重写稿，并在放行同一事件前原子替换消息；只保证正式 `MESSAGE_RECEIVED` 在重写提交后放行。`GENERATION_ENDED` 不再被扩展持有或等待：quiet 请求自身会在返回前发出该事件；若宿主等待该事件，扩展再等待 quiet Promise 便会形成循环等待。
 - 流式模式下，宿主公开 API 无法撤回已经渲染的 token 或提前发出的 `GENERATION_ENDED`；正式接收通知仍会替换为最终稿。需要严格避免初版暴露时必须关闭流式输出，详见 `README.md`。
 - `node --test`：13 个测试通过，覆盖多条正则、flags、非法正则、global 状态隔离、初版 hash/index 回退及多代版本链。
 - 修改的 JavaScript 文件均通过 `node --input-type=module --check`；`git diff --check` 通过。
