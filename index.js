@@ -11,7 +11,7 @@ import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuC
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, commitIntercept, commitDelivery } from './revisions.js';
-import { matchCancelRegex } from './auto-pipeline.js';
+import { autoSkipReason } from './auto-pipeline.js';
 
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
@@ -266,6 +266,7 @@ function settings() {
     let changed = false;
     if (typeof all[KEY].auto !== 'boolean') all[KEY].auto = false;
     if (!Array.isArray(all[KEY].cancelRegexes)) all[KEY].cancelRegexes = [];
+    if (!Array.isArray(all[KEY].triggerRegexes)) all[KEY].triggerRegexes = [];
     if (typeof all[KEY].feedback !== 'string' || PREVIOUS_DEFAULT_FEEDBACKS.includes(all[KEY].feedback)) {
         all[KEY].feedback = DEFAULT_FEEDBACK;
         changed = true;
@@ -641,13 +642,14 @@ async function rewrite(attempt, automatic = true, notice = null) {
     }
 }
 
-// Shared automatic-intercept core: cancel-regex gate, routing, quiet request,
+// Shared automatic-intercept core: regex gate, routing, quiet request,
 // job state, cancellation and fail-open handling. `deliver(job, finalText)`
 // runs on success and its return value is passed back to the caller; every
 // failure mode returns null so the caller delivers the untouched first draft.
 async function interceptAuto(attempt, deliver) {
-    if (matchCancelRegex(attempt.text, settings().cancelRegexes)) {
-        setStatus('命中取消正则，已跳过一次自动重写');
+    const skipReason = autoSkipReason(attempt.text, settings().cancelRegexes, settings().triggerRegexes);
+    if (skipReason) {
+        setStatus(skipReason === 'cancel' ? '命中取消正则，已跳过一次自动重写' : '未命中触发正则，已跳过一次自动重写');
         return null;
     }
     const { feedback, quickText } = composedQuickFeedback(attempt.key);

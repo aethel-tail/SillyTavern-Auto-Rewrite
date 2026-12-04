@@ -67,7 +67,7 @@ export function buildRewriteVersion(snapshot, sourceSwipe, draftText, finalText,
 
 const REGEX_LITERAL = /^\/(.*)\/([dgimsuvy]*)$/;
 
-function compileCancelRegex(raw) {
+function compileRegex(raw, kind = '取消自动重写') {
     if (typeof raw !== 'string') return null;
     const line = raw.trim();
     if (!line) return null;
@@ -78,7 +78,7 @@ function compileCancelRegex(raw) {
         // A fresh instance per call: /g or /y must never carry lastIndex over.
         return new RegExp(source, literal ? literal[2] : '');
     } catch (error) {
-        console.warn('[Auto Rewrite] 忽略非法的取消自动重写正则:', line, error);
+        console.warn(`[Auto Rewrite] 忽略非法的${kind}正则:`, line, error);
         return null;
     }
 }
@@ -87,8 +87,26 @@ function compileCancelRegex(raw) {
 export function matchCancelRegex(text, patterns) {
     if (typeof text !== 'string' || !Array.isArray(patterns)) return null;
     for (const raw of patterns) {
-        const regex = compileCancelRegex(raw);
+        const regex = compileRegex(raw);
         if (regex?.test(text)) return raw.trim();
     }
     return null;
+}
+
+// Combined gate for the automatic rewrite: 'cancel' when the draft hits any
+// valid cancel pattern (cancel always wins), 'trigger' when at least one
+// valid trigger pattern exists but none match the draft, null when the
+// rewrite may proceed. Trigger rules with no valid pattern (empty, blank or
+// all-illegal) impose no restriction, preserving the legacy behavior.
+export function autoSkipReason(text, cancelRegexes, triggerRegexes) {
+    if (matchCancelRegex(text, cancelRegexes)) return 'cancel';
+    if (!Array.isArray(triggerRegexes)) return null;
+    let hasValid = false;
+    for (const raw of triggerRegexes) {
+        const regex = compileRegex(raw, '触发自动重写');
+        if (!regex) continue;
+        hasValid = true;
+        if (typeof text === 'string' && regex.test(text)) return null;
+    }
+    return hasValid ? 'trigger' : null;
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fingerprint, findOriginalSwipe, matchCancelRegex } from '../auto-pipeline.js';
+import { autoSkipReason, fingerprint, findOriginalSwipe, matchCancelRegex } from '../auto-pipeline.js';
 
 test('matchCancelRegex: empty or invalid input never matches', () => {
     assert.equal(matchCancelRegex('HTTP 503', []), null);
@@ -39,6 +39,41 @@ test('matchCancelRegex: global flag carries no lastIndex between calls', () => {
 
 test('matchCancelRegex: bare pattern with slashes stays a literal match', () => {
     assert.equal(matchCancelRegex('GET /api/v1 failed', ['/api/v1']), '/api/v1');
+});
+
+test('autoSkipReason: no valid trigger rules imposes no restriction', () => {
+    assert.equal(autoSkipReason('draft', [], []), null);
+    assert.equal(autoSkipReason('draft', null, null), null);
+    assert.equal(autoSkipReason('draft', [], '503'), null);
+    assert.equal(autoSkipReason('draft', [], ['', '   ', null, 42, '(']), null);
+    // A non-string draft cannot match a valid trigger rule.
+    assert.equal(autoSkipReason(null, [], ['/draft/']), 'trigger');
+});
+
+test('autoSkipReason: trigger rules require a hit once any valid rule exists', () => {
+    assert.equal(autoSkipReason('battle scene', [], ['battle']), null);
+    assert.equal(autoSkipReason('quiet scene', [], ['battle']), 'trigger');
+    // Illegal entries are ignored but do not disable the valid ones.
+    assert.equal(autoSkipReason('quiet scene', [], ['(', 'battle']), 'trigger');
+    assert.equal(autoSkipReason('battle scene', [], ['(', 'battle']), null);
+    assert.equal(autoSkipReason('BATTLE scene', [], ['/battle/i']), null);
+});
+
+test('autoSkipReason: cancel wins over trigger, alone or combined', () => {
+    assert.equal(autoSkipReason('error 503', ['503'], []), 'cancel');
+    assert.equal(autoSkipReason('error 503', ['503'], ['503']), 'cancel');
+    assert.equal(autoSkipReason('error 503', ['503'], ['other']), 'cancel');
+    assert.equal(autoSkipReason('error 503', ['503'], ['(', '']), 'cancel');
+});
+
+test('autoSkipReason: both configured, trigger hit and no cancel hit proceeds', () => {
+    assert.equal(autoSkipReason('battle scene', ['error'], ['battle']), null);
+});
+
+test('autoSkipReason: trigger /g flag carries no lastIndex between calls', () => {
+    const triggers = ['/battle/g'];
+    assert.equal(autoSkipReason('battle scene', [], triggers), null);
+    assert.equal(autoSkipReason('battle scene', [], triggers), null);
 });
 
 test('fingerprint: stable, string-only, content-sensitive', () => {
