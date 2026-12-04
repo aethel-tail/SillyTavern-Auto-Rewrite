@@ -670,9 +670,11 @@ async function interceptAuto(attempt) {
         setStatus(`正在自动重写 · ${job.route.label}`);
         let text;
         try {
+            // Call Generate directly: TauriTavern queues context.generate behind
+            // an idle gate that cannot open while this receive listener awaits.
             // The quiet request never writes chat or re-emits MESSAGE_RECEIVED.
             // Race cancellation as host versions do not all wire this signal to fetch.
-            const request = ctx.generate('quiet', { quiet_prompt: feedback, signal: job.abort.signal, automatic_trigger: true });
+            const request = core.Generate('quiet', { quiet_prompt: feedback, signal: job.abort.signal, automatic_trigger: true });
             text = await Promise.race([request, job.cancelPromise]);
         } finally {
             job.generationFinished = true;
