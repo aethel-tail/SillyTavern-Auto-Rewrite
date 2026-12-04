@@ -310,6 +310,30 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             sync();
         }
     };
+    const createCancelRegexRow = (seq, value = '') => {
+        const row = document.createElement('div');
+        row.className = 'auto-rewrite-cancel-regex-row';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.placeholder = '503|429';
+        input.dataset.cancelRegex = '';
+        input.setAttribute('aria-describedby', `auto-rewrite-cancel-regex-${seq}-help`);
+        input.value = value;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'auto-rewrite-combo-btn auto-rewrite-cancel-regex-remove';
+        remove.title = '删除此条正则';
+        remove.setAttribute('aria-label', '删除此条正则');
+        remove.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+        row.append(input, remove);
+        return row;
+    };
+    const cancelRegexInputs = list => Array.from(list.querySelectorAll('input[data-cancel-regex]'));
+    const renumberCancelRegexRows = list => {
+        cancelRegexInputs(list).forEach((input, index) => input.setAttribute('aria-label', `取消自动重写正则 第 ${index + 1} 条`));
+    };
     const controls = () => {
         const root = document.createElement('div');
         root.className = 'auto-rewrite-controls';
@@ -317,9 +341,10 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         root.dataset.formId = String(seq);
         root.innerHTML = `<label class="auto-rewrite-setting-toggle"><span><b>首轮完成后自动重写</b></span><input type="checkbox" data-auto></label>
             <div class="auto-rewrite-cancel-rules">
-                <label class="auto-rewrite-label" for="auto-rewrite-cancel-regex-${seq}"><span>取消自动重写正则</span>
-                <textarea id="auto-rewrite-cancel-regex-${seq}" rows="3" autocomplete="off" spellcheck="false" data-cancel-regex aria-describedby="auto-rewrite-cancel-regex-${seq}-help" placeholder="503|429"></textarea></label>
-                <p class="auto-rewrite-note" id="auto-rewrite-cancel-regex-${seq}-help">每行一条，仅在自动重写时生效：首版正文命中任意一条有效正则，本次自动重写跳过并直接交付初版。支持 /pattern/flags 写法，空白行与非法正则会自动忽略。</p>
+                <div class="auto-rewrite-label"><span id="auto-rewrite-cancel-regex-${seq}-label">取消自动重写正则</span>
+                <div class="auto-rewrite-cancel-regex-list" data-cancel-regex-list role="group" aria-labelledby="auto-rewrite-cancel-regex-${seq}-label"></div>
+                <button type="button" class="auto-rewrite-combo-btn auto-rewrite-cancel-regex-add" data-cancel-regex-add title="新增一条正则" aria-label="新增一条正则"><i class="fa-solid fa-plus" aria-hidden="true"></i><span>新增正则</span></button></div>
+                <p class="auto-rewrite-note" id="auto-rewrite-cancel-regex-${seq}-help">每条正则一个输入框，仅在自动重写时生效：首版正文命中任意一条有效正则，本次自动重写跳过并直接交付初版。支持 /pattern/flags 写法，空白与非法正则会自动忽略。</p>
             </div>
             <section class="auto-rewrite-preset-card" aria-label="写作预设">
                 <h4>写作预设</h4>
@@ -355,9 +380,26 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                 </details>
             <p class="auto-rewrite-status" data-status role="status"></p>`;
         root.querySelector('[data-auto]').addEventListener('change', event => { onAuto(event.target.checked); sync(); refresh(); });
-        const cancelRegexInput = root.querySelector('[data-cancel-regex]');
-        cancelRegexInput.addEventListener('input', () => {
-            onRoute({ cancelRegexes: cancelRegexInput.value.split('\n').map(line => line.trim()).filter(Boolean) });
+        const cancelRegexList = root.querySelector('[data-cancel-regex-list]');
+        const saveCancelRegexes = () => {
+            onRoute({ cancelRegexes: cancelRegexInputs(cancelRegexList).map(input => input.value.trim()).filter(Boolean) });
+        };
+        cancelRegexList.addEventListener('input', event => {
+            if (event.target.matches('input[data-cancel-regex]')) saveCancelRegexes();
+        });
+        cancelRegexList.addEventListener('click', event => {
+            const removeBtn = event.target.closest('.auto-rewrite-cancel-regex-remove');
+            if (!removeBtn) return;
+            removeBtn.closest('.auto-rewrite-cancel-regex-row').remove();
+            if (!cancelRegexInputs(cancelRegexList).length) cancelRegexList.append(createCancelRegexRow(seq));
+            renumberCancelRegexRows(cancelRegexList);
+            saveCancelRegexes();
+        });
+        root.querySelector('[data-cancel-regex-add]').addEventListener('click', () => {
+            const row = createCancelRegexRow(seq);
+            cancelRegexList.append(row);
+            renumberCancelRegexRows(cancelRegexList);
+            row.querySelector('input').focus();
         });
         root.querySelector('[data-feedback-library-placeholder]').replaceWith(library.summary());
 
@@ -463,8 +505,17 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         for (const root of forms) {
             const seq = root.dataset.formId;
             root.querySelector('[data-auto]').checked = settings.auto;
-            const cancelRegexInput = root.querySelector('[data-cancel-regex]');
-            if (document.activeElement !== cancelRegexInput) cancelRegexInput.value = (settings.cancelRegexes ?? []).join('\n');
+            const cancelRegexList = root.querySelector('[data-cancel-regex-list]');
+            if (!cancelRegexList.contains(document.activeElement)) {
+                const values = settings.cancelRegexes ?? [];
+                const inputs = cancelRegexInputs(cancelRegexList);
+                const stale = inputs.length !== Math.max(values.length, 1)
+                    || inputs.some((input, index) => input.value !== (values[index] ?? ''));
+                if (stale) {
+                    cancelRegexList.replaceChildren(...(values.length ? values : ['']).map(value => createCancelRegexRow(seq, value)));
+                    renumberCancelRegexRows(cancelRegexList);
+                }
+            }
 
             const names = Array.from(document.querySelectorAll('#settings_preset_openai option'), option => option.text);
             for (const btn of root.querySelectorAll('[data-round-preset]')) {
