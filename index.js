@@ -10,7 +10,7 @@ import { disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, commitIntercept } from './revisions.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, commitIntercept, commitDelivery } from './revisions.js';
 import { matchCancelRegex } from './auto-pipeline.js';
 
 const KEY = 'rewrite_writer';
@@ -236,6 +236,7 @@ let ui;
 let cycle;
 let running;
 let sequence = 0;
+let hostUnregister = null;
 let mvuReadyAt = 0;
 let status = '等待下一次生成';
 const subscriptions = [];
@@ -640,20 +641,20 @@ async function rewrite(attempt, automatic = true, notice = null) {
     }
 }
 
-// Automatic path: the first draft is held inside the MESSAGE_RECEIVED listener
-// (makeFirst) while a quiet rewrite runs; on success the draft is replaced in
-// place before the same event reaches any other listener. Every failure mode
-// fails open: the untouched draft is delivered by the host's own flow.
-async function interceptAuto(attempt) {
+// Shared automatic-intercept core: cancel-regex gate, routing, quiet request,
+// job state, cancellation and fail-open handling. `deliver(job, finalText)`
+// runs on success and its return value is passed back to the caller; every
+// failure mode returns null so the caller delivers the untouched first draft.
+async function interceptAuto(attempt, deliver) {
     if (matchCancelRegex(attempt.text, settings().cancelRegexes)) {
         setStatus('命中取消正则，已跳过一次自动重写');
-        return;
+        return null;
     }
     const { feedback, quickText } = composedQuickFeedback(attempt.key);
-    if (!feedback) { setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.refresh(); return; }
+    if (!feedback) { setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.refresh(); return null; }
     const ctx = getContext();
     const now = Date.now();
-    const firstStarted = Date.parse(attempt.message.gen_started);
+    const firstStarted = Date.parse(attempt.message?.gen_started);
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key, index: attempt.index, attempt, source: attempt.message,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
@@ -661,8 +662,20 @@ async function interceptAuto(attempt) {
         abort: new AbortController(), notice: beginNotice(), quickUsedText: quickText,
         timing: { startedAt: Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
     job.cancelPromise = new Promise(resolve => { job.cancelWait = resolve; });
+    // The patched host aborts its own signal when the paused round is stopped.
+    const externalSignal = attempt.signal;
+    const onExternalAbort = () => {
+        if (!job.cancelled) { job.cancelled = true; job.timing.finishedAt ??= Date.now(); }
+        job.abort.abort();
+        job.cancelWait?.();
+    };
+    if (externalSignal) {
+        if (externalSignal.aborted) onExternalAbort();
+        else externalSignal.addEventListener?.('abort', onExternalAbort, { once: true });
+    }
     running = job;
     setStatus('正在自动重写');
+    let outcome = null;
     try {
         job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
@@ -673,8 +686,11 @@ async function interceptAuto(attempt) {
             // Call Generate directly: TauriTavern queues context.generate behind
             // an idle gate that cannot open while this receive listener awaits.
             // The quiet request never writes chat or re-emits MESSAGE_RECEIVED.
-            // Race cancellation as host versions do not all wire this signal to fetch.
-            const request = core.Generate('quiet', { quiet_prompt: feedback, signal: job.abort.signal, automatic_trigger: true });
+            // preserveGeneration keeps the patched host's generation lock (and
+            // skips the quiet GENERATION_ENDED) while it waits on this rewrite;
+            // older hosts ignore the option. Race cancellation as host versions
+            // do not all wire this signal to fetch.
+            const request = core.Generate('quiet', { quiet_prompt: feedback, signal: job.abort.signal, automatic_trigger: true, preserveGeneration: true });
             text = await Promise.race([request, job.cancelPromise]);
         } finally {
             job.generationFinished = true;
@@ -684,28 +700,113 @@ async function interceptAuto(attempt) {
         if (!finalText || finalText === '...') throw new Error('未收到可用的重写正文');
         job.timing.finishedAt ??= Date.now();
         setStatus('正在保存重写稿');
-        commitIntercept(job, finalText);
+        outcome = deliver(job, finalText, ctx) ?? null;
         job.completed = true;
-        // Streaming already painted the first draft's tokens; redraw the held
-        // message. The non-streaming host renders right after this handler.
-        if (ctx.streamingProcessor?.messageId === job.index) {
-            ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
-        }
         clearUsedQuickDraft(job);
         setStatus('重写已完成，原稿已保存为上一版');
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
+        outcome = null;
         if (!job.completed && !job.cancelled && installed && chatKey() === job.key) {
             setStatus('重写未完成，已保留并交付初版');
             globalThis.toastr?.warning(`${status}：${error.message}`);
         }
         if (!job.cancelled) console.error('[Auto Rewrite]', error);
     } finally {
+        externalSignal?.removeEventListener?.('abort', onExternalAbort);
         job.route?.release();
         job.notice?.finish(Boolean(job.completed && !job.cancelled));
         if (running === job) running = null;
         ui?.sync();
         ui?.refresh();
+    }
+    return outcome;
+}
+
+// Legacy automatic path (hosts without registerResponseInterceptor): the first
+// draft is held inside the MESSAGE_RECEIVED listener (makeFirst) while the
+// quiet rewrite runs; on success the draft is replaced in place before the
+// same event reaches any other listener.
+async function interceptAutoLegacy(attempt) {
+    await interceptAuto(attempt, (job, finalText, ctx) => {
+        commitIntercept(job, finalText);
+        // Streaming already painted the first draft's tokens; redraw the held
+        // message. The non-streaming host renders right after this handler.
+        if (ctx.streamingProcessor?.messageId === job.index) {
+            ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
+        }
+    });
+}
+
+// Host-hook eligibility probe, called by the patched host before the first
+// round's request; returning true makes the host disable streaming for that
+// round. Must stay free of side effects: the cancel regex only applies once
+// the complete draft is available in hostIntercept.
+function hostShouldIntercept({ type } = {}) {
+    return Boolean(installed && settings().auto && cycle?.eligible && !cycle.attempted && !running
+        && (type === undefined || ['normal', 'regenerate', 'swipe'].includes(type))
+        && isSingleChat(getContext()) && composedQuickFeedback(cycle.key).feedback);
+}
+
+// Host-hook intercept, called by the patched host with the complete first
+// draft before saveReply. The draft never entered the chat, so the attempt
+// targets the floor a normal reply will occupy (chat.length) or the swiped
+// message (chat.length - 1). Returning null fails open: the host delivers the
+// untouched draft natively.
+async function hostIntercept({ type, getMessage, signal } = {}) {
+    if (!installed || !settings().auto || running || !cycle?.eligible || cycle.attempted || chatKey() !== cycle.key
+        || (type !== undefined && !['normal', 'regenerate', 'swipe'].includes(type)) || !isSingleChat(getContext())) return null;
+    cycle.attempted = true;
+    if (typeof getMessage !== 'string' || !getMessage.trim() || getMessage.trim() === '...') return null;
+    const text = getMessage;
+    const message = { mes: text };
+    const ctx = getContext();
+    const swipe = type === 'swipe';
+    const previous = ctx.chat.at(-1);
+    const attempt = { key: cycle.key,
+        index: swipe ? ctx.chat.length - 1 : ctx.chat.length,
+        message, text,
+        swipeId: swipe ? (Array.isArray(previous?.swipes) && previous.swipes.length ? previous.swipes.length : 1) : 0,
+        signal };
+    return await interceptAuto(attempt, (job, finalText) => {
+        return {
+            getMessage: finalText,
+            // Called synchronously by the host after the normal/swipe message
+            // is constructed but before chat events/render. Any failure keeps
+            // the host-built message as-is (fail-open).
+            prepareReply(target, context = {}) {
+                const message = target && typeof target === 'object' ? target : context.oldMessage;
+                try { commitDelivery(job, message, finalText); }
+                catch (error) {
+                    // The host has already selected the rewritten text. Restore
+                    // the draft if version construction fails, rather than
+                    // delivering a rewrite without preserving the first draft.
+                    if (message && typeof message === 'object') {
+                        message.mes = job.attempt.text;
+                        if (Array.isArray(message.swipes) && message.swipes.length) {
+                            const sourceSwipe = Number.isInteger(message.swipe_id) ? message.swipe_id : message.swipes.length - 1;
+                            message.swipes[sourceSwipe] = job.attempt.text;
+                        }
+                    }
+                    console.error('[Auto Rewrite] Delivery', error);
+                }
+            },
+        };
+    }) ?? null;
+}
+
+// Optional patched-host hook: when the host exposes a pre-delivery response
+// interceptor, the automatic path runs there (with streaming disabled for the
+// round) and the legacy MESSAGE_RECEIVED intercept stays unused. Hosts without
+// the API keep the legacy behavior.
+function registerHostInterceptor() {
+    if (typeof core.registerResponseInterceptor !== 'function') return;
+    try {
+        const unregister = core.registerResponseInterceptor({ shouldIntercept: hostShouldIntercept, intercept: hostIntercept });
+        hostUnregister = typeof unregister === 'function' ? unregister : () => {};
+    } catch (error) {
+        console.error('[Auto Rewrite] Host response interceptor registration failed', error);
+        hostUnregister = null;
     }
 }
 
@@ -794,7 +895,9 @@ export function enable() {
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
         }
         markStaging(running); ui?.refresh();
-        if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
+        // With the host pre-delivery hook registered the automatic intercept
+        // runs there instead; this legacy path only serves older hosts.
+        if (hostUnregister || running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
         const ctx = getContext();
         const stream = ctx.streamingProcessor;
         if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
@@ -806,7 +909,7 @@ export function enable() {
         // Hold the first draft inside this listener: the host serially awaits
         // listeners, so later ones (and the host's own render/save) only run
         // after the intercept settles and can only see the final text.
-        await interceptAuto({ key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 });
+        await interceptAutoLegacy({ key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 });
     }, true);
     // Never hold GENERATION_ENDED: a host may await it inside the quiet request,
     // while the rewrite can only finish after that request returns.
@@ -869,6 +972,7 @@ export function enable() {
         void recoverInterrupted();
     });
     subscribe(events.CHAT_LOADED, () => { ui?.install(); void recoverInterrupted(); });
+    registerHostInterceptor();
     for (const type of [events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
         events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) subscribe(type, () => ui?.refresh());
     subscribe(events.MESSAGE_SENT, id => {
@@ -891,6 +995,9 @@ function resumeBackgroundWork() {
 export function disable() {
     installed = false;
     cycle = null;
+    try { hostUnregister?.(); }
+    catch (error) { console.error('[Auto Rewrite] Host interceptor removal', error); }
+    hostUnregister = null;
     disposeBackgroundDelays();
     document.removeEventListener('visibilitychange', resumeBackgroundWork);
     window.removeEventListener('pageshow', resumeBackgroundWork);

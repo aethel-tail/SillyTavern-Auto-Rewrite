@@ -2,7 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction, finishMvu } from './mvu-compat.js';
-import { fingerprint, findOriginalSwipe } from './auto-pipeline.js';
+import { fingerprint, findOriginalSwipe, buildRewriteVersion, swipeVersionInfo as info } from './auto-pipeline.js';
 
 export const REVISION = 'auto_rewrite_revision';
 export const TEMP = 'auto_rewrite_temporary';
@@ -130,11 +130,6 @@ async function redraw(index, key, { preserve = false } = {}) {
     return pin;
 }
 
-function info(message) {
-    return { send_date: message.send_date, gen_started: message.gen_started, gen_finished: message.gen_finished,
-        extra: structuredClone(message.extra ?? {}) };
-}
-
 export async function collapse(job, result) {
     const ctx = getContext();
     if (!ownsTail(job, ctx)) throw new Error('聊天或原稿已变化，未覆盖新的聊天内容');
@@ -188,31 +183,33 @@ export function commitIntercept(job, text) {
         || source.mes !== job.attempt.text || (source.swipe_id ?? 0) !== job.attempt.swipeId) {
         throw new Error('聊天或初版已变化，未提交重写稿');
     }
-    const original = structuredClone(source);
-    original.swipes ??= [original.mes];
-    if (!original.swipes.length) original.swipes.push(original.mes);
-    const sourceSwipe = job.attempt.swipeId;
-    original.swipes[sourceSwipe] = job.attempt.text;
-    original.swipe_info = original.swipes.map((_, i) => structuredClone(original.swipe_info?.[i] ?? {}));
-    original.swipe_info[sourceSwipe] = info(original);
-    const final = { ...original, mes: text };
-    final.extra = structuredClone(original.extra ?? {});
-    const parent = original.extra?.[REVISION];
-    const originalSwipe = findOriginalSwipe(original.swipes, parent, sourceSwipe);
-    const rewrittenSwipe = original.swipes.length;
-    final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]),
-        sourceSwipe, rewrittenSwipe, automatic: true, timing: { ...job.timing }, stopped: false, mvuPending: false };
-    final.swipes = [...original.swipes, text];
-    final.swipe_id = rewrittenSwipe;
-    final.swipe_info = [...original.swipe_info, info(final)];
-    // Keep the per-swipe variable snapshots aligned; MVU's own receive listener
-    // re-parses the final text into the new slot after we release the event.
-    if (Array.isArray(original.variables)) {
-        final.variables = [...original.variables.map(value => structuredClone(value)), structuredClone(original.variables[sourceSwipe] ?? {})];
-    }
+    const final = buildRewriteVersion(structuredClone(source), job.attempt.swipeId, job.attempt.text, text, REVISION,
+        { id: job.id, automatic: true, timing: { ...job.timing }, stopped: false, mvuPending: false });
     for (const key of Object.keys(source)) if (!Object.hasOwn(final, key)) delete source[key];
     Object.assign(source, final);
     return source;
+}
+
+// Host-hook delivery commit: the patched host constructs the delivered message
+// (normal: a fresh message without swipes; swipe: the old swipes plus the
+// freshly appended current empty slot) and calls this synchronously before
+// chat events/render. The complete first draft never entered the chat, so no
+// old-object guard applies; the draft becomes the previous swipe and the
+// rewrite the current one. Must stay synchronous: the host continues its own
+// save/render flow right after this returns.
+export function commitDelivery(job, target, text) {
+    if (!target || typeof target !== 'object' || target.is_user || target.is_system) {
+        throw new Error('交付目标无效，未提交重写稿');
+    }
+    const swipes = Array.isArray(target.swipes) ? target.swipes : [];
+    const sourceSwipe = swipes.length
+        ? (Number.isInteger(target.swipe_id) && target.swipe_id >= 0 && target.swipe_id < swipes.length ? target.swipe_id : swipes.length - 1)
+        : 0;
+    const final = buildRewriteVersion(structuredClone(target), sourceSwipe, job.attempt.text, text, REVISION,
+        { id: job.id, automatic: true, timing: { ...job.timing }, stopped: false, mvuPending: false });
+    for (const key of Object.keys(target)) if (!Object.hasOwn(final, key)) delete target[key];
+    Object.assign(target, final);
+    return target;
 }
 
 export async function restore(job) {

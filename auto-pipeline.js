@@ -24,6 +24,47 @@ export function findOriginalSwipe(swipes, record, fallback = null) {
     return Number.isInteger(fallback) && fallback >= 0 && fallback < swipes.length ? fallback : null;
 }
 
+// Per-swipe metadata snapshot shared by the collapse and intercept commits.
+export function swipeVersionInfo(message) {
+    return { send_date: message.send_date, gen_started: message.gen_started, gen_finished: message.gen_finished,
+        extra: structuredClone(message.extra ?? {}) };
+}
+
+// Shared version construction for automatic intercept delivery: the delivered
+// message keeps the first draft as the previous swipe and points the current
+// swipe at the rewritten text, with swipe_info, the revision record and
+// per-swipe variables prepared in one pass. Pure and synchronous so both the
+// legacy MESSAGE_RECEIVED commit (commitIntercept) and the host prepareReply
+// hook (commitDelivery) build identical version lists, and so plain Node can
+// unit-test the construction. `snapshot` must be a mutable clone of the
+// delivered message; the caller decides how to write the result back.
+// - normal delivery: the target has no swipes yet, the draft text becomes
+//   swipe 0 and the rewrite swipe 1.
+// - swipe delivery: the target already has the old swipes plus the freshly
+//   appended current (empty) slot at sourceSwipe; the draft fills that slot
+//   and the rewrite is appended after it.
+export function buildRewriteVersion(snapshot, sourceSwipe, draftText, finalText, revisionKey, record) {
+    snapshot.swipes ??= [snapshot.mes];
+    if (!snapshot.swipes.length) snapshot.swipes.push(snapshot.mes);
+    snapshot.swipes[sourceSwipe] = draftText;
+    snapshot.swipe_info = snapshot.swipes.map((_, i) => structuredClone(snapshot.swipe_info?.[i] ?? {}));
+    snapshot.swipe_info[sourceSwipe] = swipeVersionInfo(snapshot);
+    const final = { ...snapshot, mes: finalText };
+    final.extra = structuredClone(snapshot.extra ?? {});
+    const originalSwipe = findOriginalSwipe(snapshot.swipes, snapshot.extra?.[revisionKey], sourceSwipe);
+    final.extra[revisionKey] = { ...record, originalSwipe, originalHash: fingerprint(snapshot.swipes[originalSwipe]),
+        sourceSwipe, rewrittenSwipe: snapshot.swipes.length };
+    final.swipes = [...snapshot.swipes, finalText];
+    final.swipe_id = snapshot.swipes.length;
+    final.swipe_info = [...snapshot.swipe_info, swipeVersionInfo(final)];
+    // Keep the per-swipe variable snapshots aligned; MVU's own receive listener
+    // re-parses the final text into the new slot after delivery.
+    if (Array.isArray(snapshot.variables)) {
+        final.variables = [...snapshot.variables.map(value => structuredClone(value)), structuredClone(snapshot.variables[sourceSwipe] ?? {})];
+    }
+    return final;
+}
+
 const REGEX_LITERAL = /^\/(.*)\/([dgimsuvy]*)$/;
 
 function compileCancelRegex(raw) {
