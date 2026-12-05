@@ -654,7 +654,10 @@ async function rewrite(attempt, automatic = true, notice = null) {
 // failure mode returns null so the caller delivers the untouched first draft.
 async function interceptAuto(attempt, deliver) {
     console.log(`[AutoRewrite][raw-message-begin] index=${attempt.index} length=${attempt.text?.length ?? 0}`);
-    console.log(attempt.text);
+    const rawChunks = String(attempt.text ?? '').match(/[\s\S]{1,1500}/gu) ?? [];
+    for (let index = 0; index < rawChunks.length; index++) {
+        console.log(`[AutoRewrite][raw-message-chunk ${index + 1}/${rawChunks.length}]\n${rawChunks[index]}`);
+    }
     console.log(`[AutoRewrite][raw-message-end] index=${attempt.index}`);
     const config = settings();
     const skipReason = autoSkipReason(attempt.text, config.cancelRegexes, config.triggerRegexes);
