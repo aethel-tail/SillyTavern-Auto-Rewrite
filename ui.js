@@ -698,7 +698,18 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             quickInput.style.height = `${nextHeight}px`;
             quickInput.style.overflowY = quickInput.scrollHeight + 2 > 96 ? 'auto' : 'hidden';
         };
-        root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
+        const rewriteBtn = root.querySelector('[data-rewrite]');
+        rewriteBtn.addEventListener('click', () => onRewrite(shown?.reply));
+        rewriteBtn.addEventListener('contextmenu', event => {
+            if (rewriteBtn.disabled || !shown?.link) return;
+            event.preventDefault();
+            const reply = shown?.reply;
+            menu.open({
+                anchor: rewriteBtn,
+                items: [{ value: 'first', label: '使用第一版进行重写', sub: '切回真正初版作为底稿再写一版' }],
+                onPick: value => { if (value === 'first') onRewrite(reply); },
+            });
+        });
         root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
             const nextOpen = !shown?.quick?.open;
             onQuickChange?.({ open: nextOpen });
@@ -781,6 +792,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         button.title = view.waiting
             ? '等待保存完成后自动开始重写'
             : ((view.blocker && view.blocker !== '正在保存聊天') ? view.blocker : view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : `重写当前第 ${view.reply.swipeId + 1} 版`);
+        if (view.link) button.title += '\n右键：使用第一版进行重写';
 
         // This status is optional on upstream SillyTavern. Its label is replaced
         // per request, so the label from the initial reply cannot enter this row.
