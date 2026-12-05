@@ -653,6 +653,9 @@ async function rewrite(attempt, automatic = true, notice = null) {
 // runs on success and its return value is passed back to the caller; every
 // failure mode returns null so the caller delivers the untouched first draft.
 async function interceptAuto(attempt, deliver) {
+    console.log(`[AutoRewrite][raw-message-begin] index=${attempt.index} length=${attempt.text?.length ?? 0}`);
+    console.log(attempt.text);
+    console.log(`[AutoRewrite][raw-message-end] index=${attempt.index}`);
     const config = settings();
     const skipReason = autoSkipReason(attempt.text, config.cancelRegexes, config.triggerRegexes);
     if (skipReason) {
