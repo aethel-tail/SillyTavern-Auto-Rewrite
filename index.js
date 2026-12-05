@@ -242,6 +242,11 @@ let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
 
+// Diagnostic instrumentation for "auto rewrite never triggered" reports.
+// Logs gate decisions and lengths only, never chat content.
+// Filter the console with [AutoRewrite][diag].
+const diag = (...args) => console.log('[AutoRewrite][diag]', ...args);
+
 function getQuickDraft(key = chatKey()) {
     let draft = quickDrafts.get(key);
     if (!draft) {
@@ -647,13 +652,19 @@ async function rewrite(attempt, automatic = true, notice = null) {
 // runs on success and its return value is passed back to the caller; every
 // failure mode returns null so the caller delivers the untouched first draft.
 async function interceptAuto(attempt, deliver) {
-    const skipReason = autoSkipReason(attempt.text, settings().cancelRegexes, settings().triggerRegexes);
+    const config = settings();
+    const skipReason = autoSkipReason(attempt.text, config.cancelRegexes, config.triggerRegexes);
     if (skipReason) {
+        diag('interceptAuto 跳过', { reason: skipReason, textLength: attempt.text?.length ?? null,
+            cancelRegexes: config.cancelRegexes.length, triggerRegexes: config.triggerRegexes.length });
         setStatus(skipReason === 'cancel' ? '命中取消正则，已跳过一次自动重写' : '未命中触发正则，已跳过一次自动重写');
         return null;
     }
     const { feedback, quickText } = composedQuickFeedback(attempt.key);
-    if (!feedback) { setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.refresh(); return null; }
+    if (!feedback) {
+        diag('interceptAuto 跳过：没有生效的修改意见', { quickLength: quickText.length });
+        setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.refresh(); return null;
+    }
     const ctx = getContext();
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message?.gen_started);
@@ -677,6 +688,8 @@ async function interceptAuto(attempt, deliver) {
     }
     running = job;
     setStatus('正在自动重写');
+    diag('interceptAuto 接管初稿', { id: job.id, key: job.key, index: job.index,
+        textLength: attempt.text?.length ?? null, feedbackLength: feedback.length, quickLength: quickText.length });
     let outcome = null;
     try {
         job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
@@ -685,6 +698,7 @@ async function interceptAuto(attempt, deliver) {
         setStatus(`正在自动重写 · ${job.route.label}`);
         let text;
         try {
+            diag('interceptAuto 发起 quiet Generate', { id: job.id, route: job.route.label });
             // Call Generate directly: TauriTavern queues context.generate behind
             // an idle gate that cannot open while this receive listener awaits.
             // The quiet request never writes chat or re-emits MESSAGE_RECEIVED.
@@ -706,9 +720,12 @@ async function interceptAuto(attempt, deliver) {
         job.completed = true;
         clearUsedQuickDraft(job);
         setStatus('重写已完成，原稿已保存为上一版');
+        diag('interceptAuto 完成', { id: job.id, finalLength: finalText.length, delivered: outcome != null });
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
         outcome = null;
+        diag('interceptAuto 失败，交付初版', { id: job.id, cancelled: Boolean(job.cancelled),
+            completed: Boolean(job.completed), error: error?.message });
         if (!job.completed && !job.cancelled && installed && chatKey() === job.key) {
             setStatus('重写未完成，已保留并交付初版');
             globalThis.toastr?.warning(`${status}：${error.message}`);
@@ -745,9 +762,19 @@ async function interceptAutoLegacy(attempt) {
 // round. Must stay free of side effects: the cancel regex only applies once
 // the complete draft is available in hostIntercept.
 function hostShouldIntercept({ type } = {}) {
-    return Boolean(installed && settings().auto && cycle?.eligible && !cycle.attempted && !running
-        && (type === undefined || ['normal', 'regenerate', 'swipe'].includes(type))
-        && isSingleChat(getContext()) && composedQuickFeedback(cycle.key).feedback);
+    const auto = Boolean(settings().auto);
+    const eligible = Boolean(cycle?.eligible);
+    const attempted = Boolean(cycle?.attempted);
+    const busy = Boolean(running);
+    const typeAllowed = type === undefined || ['normal', 'regenerate', 'swipe'].includes(type);
+    const single = isSingleChat(getContext());
+    // Keep the original short-circuit: the feedback lookup only runs once every
+    // cheaper gate has passed, exactly as in the previous single expression.
+    const feedback = installed && auto && eligible && !attempted && !busy && typeAllowed && single
+        ? Boolean(composedQuickFeedback(cycle.key).feedback) : false;
+    const result = Boolean(installed && auto && eligible && !attempted && !busy && typeAllowed && single && feedback);
+    diag('hostShouldIntercept', { type, installed, auto, eligible, attempted, running: busy, typeAllowed, single, feedback, result });
+    return result;
 }
 
 // Host-hook intercept, called by the patched host with the complete first
@@ -756,10 +783,22 @@ function hostShouldIntercept({ type } = {}) {
 // message (chat.length - 1). Returning null fails open: the host delivers the
 // untouched draft natively.
 async function hostIntercept({ type, getMessage, signal } = {}) {
-    if (!installed || !settings().auto || running || !cycle?.eligible || cycle.attempted || chatKey() !== cycle.key
-        || (type !== undefined && !['normal', 'regenerate', 'swipe'].includes(type)) || !isSingleChat(getContext())) return null;
+    const auto = Boolean(settings().auto);
+    const eligible = Boolean(cycle?.eligible);
+    const attempted = Boolean(cycle?.attempted);
+    const busy = Boolean(running);
+    const sameKey = cycle ? chatKey() === cycle.key : false;
+    const typeAllowed = type === undefined || ['normal', 'regenerate', 'swipe'].includes(type);
+    const single = isSingleChat(getContext());
+    if (!(installed && auto && !busy && eligible && !attempted && sameKey && typeAllowed && single)) {
+        diag('hostIntercept 跳过', { type, installed, auto, running: busy, eligible, attempted, sameKey, typeAllowed, single });
+        return null;
+    }
     cycle.attempted = true;
-    if (typeof getMessage !== 'string' || !getMessage.trim() || getMessage.trim() === '...') return null;
+    if (typeof getMessage !== 'string' || !getMessage.trim() || getMessage.trim() === '...') {
+        diag('hostIntercept 跳过：初稿不可用', { type, textLength: typeof getMessage === 'string' ? getMessage.length : null });
+        return null;
+    }
     const text = getMessage;
     const message = { mes: text };
     const ctx = getContext();
@@ -770,7 +809,8 @@ async function hostIntercept({ type, getMessage, signal } = {}) {
         message, text,
         swipeId: swipe ? (Array.isArray(previous?.swipes) && previous.swipes.length ? previous.swipes.length : 1) : 0,
         signal };
-    return await interceptAuto(attempt, (job, finalText) => {
+    diag('hostIntercept 接管初稿', { type, index: attempt.index, swipeId: attempt.swipeId, textLength: text.length, signalAborted: Boolean(signal?.aborted) });
+    const result = await interceptAuto(attempt, (job, finalText) => {
         return {
             getMessage: finalText,
             // Called synchronously by the host after the normal/swipe message
@@ -795,6 +835,8 @@ async function hostIntercept({ type, getMessage, signal } = {}) {
             },
         };
     }) ?? null;
+    diag('hostIntercept 结果', { type, delivered: result != null });
+    return result;
 }
 
 // Optional patched-host hook: when the host exposes a pre-delivery response
@@ -802,13 +844,18 @@ async function hostIntercept({ type, getMessage, signal } = {}) {
 // round) and the legacy MESSAGE_RECEIVED intercept stays unused. Hosts without
 // the API keep the legacy behavior.
 function registerHostInterceptor() {
-    if (typeof core.registerResponseInterceptor !== 'function') return;
+    if (typeof core.registerResponseInterceptor !== 'function') {
+        diag('宿主无 registerResponseInterceptor API，自动重写走 legacy MESSAGE_RECEIVED 路径');
+        return;
+    }
     try {
         const unregister = core.registerResponseInterceptor({ shouldIntercept: hostShouldIntercept, intercept: hostIntercept });
         hostUnregister = typeof unregister === 'function' ? unregister : () => {};
+        diag('宿主响应拦截器注册成功');
     } catch (error) {
         console.error('[Auto Rewrite] Host response interceptor registration failed', error);
         hostUnregister = null;
+        diag('宿主响应拦截器注册失败', error?.message);
     }
 }
 
@@ -858,13 +905,16 @@ export function enable() {
         ui?.sync(); ui?.refresh();
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
-        if (dryRun) return;
+        const mvu = mvuBusy();
+        diag('GENERATION_STARTED', { type, dryRun: Boolean(dryRun), mvuBusy: mvu,
+            running: Boolean(running), single: isSingleChat(getContext()), automatic: Boolean(options?.automatic_trigger) });
+        if (dryRun) { diag('GENERATION_STARTED 忽略：dryRun'); return; }
         // An MVU extra-model request belongs to the active turn, not a new
         // user generation that should take over or invalidate the rewrite.
-        if (mvuBusy()) { if (running?.inplace) clearInplacePrompts(running); return; }
+        if (mvu) { if (running?.inplace) clearInplacePrompts(running); diag('GENERATION_STARTED 忽略：MVU 解析中'); return; }
         if (running) {
             if (running.inplace) {
-                if (type === 'quiet') { clearInplacePrompts(running); return; }
+                if (type === 'quiet') { clearInplacePrompts(running); diag('GENERATION_STARTED 忽略：inplace quiet 请求'); return; }
                 const rootSwipe = running.awaitingNativeSwipe && !running.nativeStarted && type === 'swipe';
                 const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
                     && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
@@ -872,6 +922,7 @@ export function enable() {
                     running.replyReceived = false;
                     running.nativeStarted = true;
                     updateInplacePrompts(running, type);
+                    diag('GENERATION_STARTED：inplace 原生续写', { rootSwipe, toolContinuation });
                     return;
                 }
             }
@@ -882,11 +933,15 @@ export function enable() {
                 running.abort?.abort();
                 running.cancelWait?.();
                 setStatus('已由其他生成流程接管');
+                diag('GENERATION_STARTED：其他生成接管，取消当前重写', { generating: Boolean(running.generating), automatic: Boolean(options?.automatic_trigger) });
+            } else {
+                diag('GENERATION_STARTED 忽略：当前重写的自有请求');
             }
             return;
         }
         cycle = { id: ++sequence, key: chatKey(), attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()) };
+        diag('GENERATION_STARTED 建立 cycle', { id: cycle.id, key: cycle.key, eligible: cycle.eligible, type });
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, async (id, type) => {
@@ -899,15 +954,34 @@ export function enable() {
         markStaging(running); ui?.refresh();
         // With the host pre-delivery hook registered the automatic intercept
         // runs there instead; this legacy path only serves older hosts.
-        if (hostUnregister || running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
+        const auto = Boolean(settings().auto);
+        const eligible = Boolean(cycle?.eligible);
+        const attempted = Boolean(cycle?.attempted);
+        diag('MESSAGE_RECEIVED', { id, type, hostUnregister: Boolean(hostUnregister),
+            running: Boolean(running), auto, eligible, attempted });
+        if (hostUnregister || running || !auto || !eligible || attempted || type === 'first_message') {
+            diag('MESSAGE_RECEIVED 跳过：legacy gate', { hostUnregister: Boolean(hostUnregister),
+                running: Boolean(running), auto, eligible, attempted, firstMessage: type === 'first_message' });
+            return;
+        }
         const ctx = getContext();
         const stream = ctx.streamingProcessor;
-        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
+        if (stream?.isStopped || stream?.abortController?.signal.aborted) {
+            diag('MESSAGE_RECEIVED 跳过：流已停止', { id, type });
+            return;
+        }
         const message = ctx.chat.at(-1);
         const text = message?.mes;
         if (chatKey(ctx) !== cycle.key || Number(id) !== ctx.chat.length - 1 || !message
-            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
+            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') {
+            diag('MESSAGE_RECEIVED 跳过：末条消息不匹配', { id, type, sameKey: chatKey(ctx) === cycle.key,
+                lastIndex: Number(id) === ctx.chat.length - 1, hasMessage: Boolean(message),
+                isUser: Boolean(message?.is_user), isSystem: Boolean(message?.is_system),
+                textLength: typeof text === 'string' ? text.length : null });
+            return;
+        }
         cycle.attempted = true;
+        diag('MESSAGE_RECEIVED 触发 legacy 自动重写', { id, type, textLength: text.length });
         // Hold the first draft inside this listener: the host serially awaits
         // listeners, so later ones (and the host's own render/save) only run
         // after the intercept settles and can only see the final text.
@@ -961,6 +1035,7 @@ export function enable() {
     });
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
         events.CONNECTION_PROFILE_LOADED]) subscribe(type, () => {
+        diag('上下文事件，清空 cycle', { event: type, hadCycle: Boolean(cycle), running: Boolean(running) });
         cycle = null;
         if (running) {
             running.cancelled = true;
@@ -975,6 +1050,26 @@ export function enable() {
     });
     subscribe(events.CHAT_LOADED, () => { ui?.install(); void recoverInterrupted(); });
     registerHostInterceptor();
+    try {
+        const ctx = getContext();
+        const config = settings();
+        const { feedback, quickText } = composedQuickFeedback(chatKey(ctx));
+        const entries = composedFeedback(config).entries;
+        diag('enable 状态', {
+            auto: Boolean(config.auto),
+            hostInterceptorApi: typeof core.registerResponseInterceptor === 'function',
+            hostRegistered: Boolean(hostUnregister),
+            single: isSingleChat(ctx),
+            cancelRegexes: config.cancelRegexes,
+            triggerRegexes: config.triggerRegexes,
+            feedbackNonEmpty: Boolean(feedback),
+            feedbackLength: feedback.length,
+            enabledEntries: entries.map(entry => entry.name),
+            quickLength: quickText.length,
+        });
+    } catch (error) {
+        console.warn('[AutoRewrite][diag] enable 状态记录失败', error);
+    }
     for (const type of [events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
         events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) subscribe(type, () => ui?.refresh());
     subscribe(events.MESSAGE_SENT, id => {
