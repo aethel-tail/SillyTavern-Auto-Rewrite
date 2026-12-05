@@ -245,7 +245,8 @@ const quickDrafts = new Map();
 // Diagnostic instrumentation for "auto rewrite never triggered" reports.
 // Logs gate decisions and lengths only, never chat content.
 // Filter the console with [AutoRewrite][diag].
-const diag = (...args) => console.log('[AutoRewrite][diag]', ...args);
+// TauriTavern collapses object arguments in file logs, so retain their values as JSON.
+const diag = (...args) => console.log('[AutoRewrite][diag]', ...args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : arg));
 
 function getQuickDraft(key = chatKey()) {
     let draft = quickDrafts.get(key);
