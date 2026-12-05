@@ -3,6 +3,7 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction, finishMvu } from './mvu-compat.js';
 import { fingerprint, findOriginalSwipe, buildRewriteVersion, swipeVersionInfo as info } from './auto-pipeline.js';
+import { commitGuardReport } from './intercept-diagnostics.js';
 
 export const REVISION = 'auto_rewrite_revision';
 export const TEMP = 'auto_rewrite_temporary';
@@ -181,6 +182,7 @@ export function commitIntercept(job, text) {
     const source = job.source;
     if (keyOf(ctx) !== job.key || ctx.chat[job.index] !== source || source.is_user || source.is_system
         || source.mes !== job.attempt.text || (source.swipe_id ?? 0) !== job.attempt.swipeId) {
+        diagGuardFailure(job, ctx);
         throw new Error('聊天或初版已变化，未提交重写稿');
     }
     const final = buildRewriteVersion(structuredClone(source), job.attempt.swipeId, job.attempt.text, text, REVISION,
@@ -188,6 +190,17 @@ export function commitIntercept(job, text) {
     for (const key of Object.keys(source)) if (!Object.hasOwn(final, key)) delete source[key];
     Object.assign(source, final);
     return source;
+}
+
+// Structured detail for a failed commitIntercept guard: per-condition
+// booleans plus content-free fingerprints/snapshots. Diagnostics must never
+// mask the original guard error, so any failure here is swallowed.
+function diagGuardFailure(job, ctx) {
+    try {
+        console.log('[AutoRewrite][diag]', 'commitIntercept 守卫失败', JSON.stringify(commitGuardReport(job, ctx, keyOf(ctx))));
+    } catch (error) {
+        console.warn('[AutoRewrite][diag] commitIntercept 守卫诊断失败', error?.message ?? error);
+    }
 }
 
 // Host-hook delivery commit: the patched host constructs the delivered message

@@ -723,6 +723,15 @@ async function interceptAuto(attempt, deliver) {
         if (!finalText || finalText === '...') throw new Error('未收到可用的重写正文');
         job.timing.finishedAt ??= Date.now();
         setStatus('正在保存重写稿');
+        // Explicit "generation returned" node: separates request/generation
+        // failures from commit-guard failures. Source consistency is only
+        // expected on the legacy path (the host path's source is a stub).
+        diag('interceptAuto 生成成功，准备提交', { id: job.id, finalLength: finalText.length,
+            elapsedMs: Date.now() - job.timing.rewriteStartedAt, route: job.route?.label ?? null,
+            sameKey: chatKey() === job.key, index: job.index,
+            sourceIntact: getContext().chat[job.index] === job.source,
+            sourceMesMatches: job.source?.mes === job.attempt.text,
+            sourceSwipeMatches: (job.source?.swipe_id ?? 0) === job.attempt.swipeId });
         outcome = deliver(job, finalText, ctx) ?? null;
         job.completed = true;
         clearUsedQuickDraft(job);
@@ -732,7 +741,12 @@ async function interceptAuto(attempt, deliver) {
         job.timing.finishedAt ??= Date.now();
         outcome = null;
         diag('interceptAuto 失败，交付初版', { id: job.id, cancelled: Boolean(job.cancelled),
-            completed: Boolean(job.completed), error: error?.message });
+            completed: Boolean(job.completed), generationFinished: Boolean(job.generationFinished),
+            route: job.route?.label ?? null,
+            rewriteStartedAt: job.timing.rewriteStartedAt ?? null, finishedAt: job.timing.finishedAt ?? null,
+            elapsedMs: Number.isFinite(job.timing.rewriteStartedAt) && Number.isFinite(job.timing.finishedAt)
+                ? job.timing.finishedAt - job.timing.rewriteStartedAt : null,
+            error: error?.message });
         if (!job.completed && !job.cancelled && installed && chatKey() === job.key) {
             setStatus('重写未完成，已保留并交付初版');
             globalThis.toastr?.warning(`${status}：${error.message}`);
