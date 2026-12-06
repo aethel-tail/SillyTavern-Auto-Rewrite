@@ -2,12 +2,11 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction, finishMvu } from './mvu-compat.js';
-import { fingerprint, findOriginalSwipe, buildRewriteVersion, swipeVersionInfo as info, restoreScopedText } from './auto-pipeline.js';
+import { fingerprint, findOriginalSwipe, buildRewriteVersion, swipeVersionInfo as info } from './auto-pipeline.js';
 import { commitGuardReport } from './intercept-diagnostics.js';
 
 export const REVISION = 'auto_rewrite_revision';
 export const TEMP = 'auto_rewrite_temporary';
-export const SCOPE = 'auto_rewrite_scope';
 const RECEIPT = 'st.auto-rewrite.pending:';
 export const keyOf = ctx => `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
 
@@ -23,48 +22,9 @@ export function forget(job) {
     } catch { /* Storage is optional. */ }
 }
 
-// Content-scope swap: while a scoped rewrite generates, the source message
-// temporarily carries only the selected inner range so the normal-generation
-// history shows exactly what is being rewritten. The lightweight marker
-// persists the whole scope record (original/inner/prefix/suffix) so
-// revertScope/recover() can undo an interrupted swap after a refresh or crash
-// without losing text outside the tags.
-export function applyScope(job) {
-    const source = job.source;
-    source.extra ??= {};
-    source.extra[SCOPE] = { id: job.id, ...job.scope };
-    source.mes = job.scope.inner;
-}
-
-// Restores the full text from the persisted scope marker: an untouched swap
-// restores the original verbatim; a third-party edit of the inner range is
-// kept and only the outer text is put back around it; an already complete
-// prefix...suffix text is kept as-is. The marker is removed only after a
-// successful restore/merge — a non-string message text or an invalid marker
-// keeps the marker and reports failure instead of writing a bad message.
-export function revertScope(source, id = null) {
-    const record = source?.extra?.[SCOPE];
-    if (!record) return false;
-    if (id != null && record.id !== id) return false;
-    if (typeof source.mes !== 'string') return false;
-    const restored = restoreScopedText(record, source.mes);
-    if (restored === null) return false;
-    source.mes = restored;
-    delete source.extra[SCOPE];
-    return true;
-}
-
-// Formal commit guards (collapse/restore/recover/...) keep the default and
-// only accept the untouched full source text. During a scoped rewrite the
-// source temporarily carries only the inner range, so the in-generation
-// live/staging paths pass allowScope to also accept exactly that persisted
-// swap state (the marker id must match this very job).
-export function ownsTail(job, ctx = getContext(), allowScope = false) {
-    const textOwned = job.source.mes === job.attempt.text
-        || (allowScope && job.scope?.scoped && job.source.mes === job.scope.inner
-            && job.source.extra?.[SCOPE]?.id === job.id);
+export function ownsTail(job, ctx = getContext()) {
     return keyOf(ctx) === job.key && ctx.chat[job.index] === job.source
-        && textOwned && (job.source.swipe_id ?? 0) === job.attempt.swipeId
+        && job.source.mes === job.attempt.text && (job.source.swipe_id ?? 0) === job.attempt.swipeId
         && job.prefix.every((message, i) => ctx.chat[i] === message)
         && ctx.chat[job.index + 1] === job.feedback && job.feedback?.extra?.[TEMP]?.id === job.id
         && ctx.chat.slice(job.index + 2).every(message => !message.is_user);
@@ -77,8 +37,8 @@ export function rememberStoppedFallback(job) {
 }
 
 export function liveReply(job) {
+    if (!job || job.cancelled || !ownsTail(job)) return null;
     const ctx = getContext();
-    if (!job || job.cancelled || !ownsTail(job, ctx, true)) return null;
     for (let index = ctx.chat.length - 1; index > job.index + 1; index--) {
         const message = ctx.chat[index];
         if (!message.is_user && !message.is_system && document.querySelector(`#chat > .mes[mesid="${index}"]`)) {
@@ -95,7 +55,7 @@ function revealOriginal(source) {
 }
 
 export function markStaging(job) {
-    if (!job || !ownsTail(job, getContext(), true)) return;
+    if (!job || !ownsTail(job)) return;
     const source = document.querySelector(`#chat > .mes[mesid="${job.index}"]`);
     const preview = liveReply(job);
     document.querySelectorAll('#chat > .mes').forEach(node => {
@@ -298,15 +258,6 @@ export async function restore(job) {
 
 export async function recover() {
     const ctx = getContext();
-    // A leftover scope marker always means an interrupted scoped rewrite (the
-    // swap is reverted on every in-session path). Restore the full text before
-    // any receipt validation so a refresh or crash never leaves only the inner
-    // range in the chat, and the existing recovery receipts stay valid.
-    let scopeRestored = false;
-    for (const message of ctx.chat) {
-        if (message?.extra?.[SCOPE]) scopeRestored = revertScope(message) || scopeRestored;
-    }
-    if (scopeRestored) await ctx.saveChat();
     let saved;
     try { saved = JSON.parse(sessionStorage.getItem(RECEIPT + keyOf(ctx)) || 'null'); } catch { /* Use the persisted MVU transaction below. */ }
     if (!saved) {

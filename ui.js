@@ -354,11 +354,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                 <button type="button" class="auto-rewrite-combo-btn auto-rewrite-regex-add" data-regex-add="${group.key}" title="新增一条正则" aria-label="新增一条正则"><i class="fa-solid fa-plus" aria-hidden="true"></i><span>新增正则</span></button></div>
                 <p class="auto-rewrite-note" id="auto-rewrite-${group.key}-regex-${seq}-help">${group.help}</p>
             </div>`).join('')}
-            <div class="auto-rewrite-regex-rules">
-                <div class="auto-rewrite-label"><span>正文内容选择器</span>
-                <div class="auto-rewrite-regex-row"><input type="text" data-content-selector autocomplete="off" spellcheck="false" placeholder="content" aria-label="正文内容选择器" aria-describedby="auto-rewrite-content-selector-${seq}-help"></div></div>
-                <p class="auto-rewrite-note" id="auto-rewrite-content-selector-${seq}-help">留空重写全部；填写标签名时仅重写首个 &lt;标签&gt;…&lt;/标签&gt; 内文，找不到则不重写。</p>
-            </div>
             <section class="auto-rewrite-preset-card" aria-label="写作预设">
                 <h4>写作预设</h4>
                 <div class="auto-rewrite-preset-grid">
@@ -416,8 +411,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                 row.querySelector('input').focus();
             });
         }
-        const selectorInput = root.querySelector('[data-content-selector]');
-        selectorInput.addEventListener('input', () => onRoute({ contentSelector: selectorInput.value.trim() }));
         root.querySelector('[data-feedback-library-placeholder]').replaceWith(library.summary());
 
         const openBtnMenu = (btn, onPick, box = btn, opts = {}) => {
@@ -533,10 +526,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                     regexList.replaceChildren(...(values.length ? values : ['']).map(value => createRegexRow(seq, group, value)));
                     renumberRegexRows(regexList, group);
                 }
-            }
-            const selectorInput = root.querySelector('[data-content-selector]');
-            if (document.activeElement !== selectorInput && selectorInput.value !== (settings.contentSelector ?? '')) {
-                selectorInput.value = settings.contentSelector ?? '';
             }
 
             const names = Array.from(document.querySelectorAll('#settings_preset_openai option'), option => option.text);
