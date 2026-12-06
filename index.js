@@ -6,12 +6,12 @@ import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createRewriteUI } from './ui.js';
 import { createModelRouting } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
-import { disposeBackgroundDelays } from './background-scheduler.js';
+import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, commitIntercept, commitDelivery } from './revisions.js';
-import { autoSkipReason } from './auto-pipeline.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, commitIntercept, commitDelivery, applyScope, revertScope } from './revisions.js';
+import { autoSkipReason, resolveContentScope, rebuildContentScope, scopeInstruction } from './auto-pipeline.js';
 
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
@@ -234,7 +234,9 @@ const PREVIOUS_DEFAULT_FEEDBACKS = [
 let installed = false;
 let ui;
 let cycle;
+let pending;
 let running;
+let scheduler;
 let sequence = 0;
 let hostUnregister = null;
 let mvuReadyAt = 0;
@@ -279,6 +281,7 @@ function settings() {
     }
     if (typeof all[KEY].profileId !== 'string') all[KEY].profileId = '';
     if (typeof all[KEY].model !== 'string') all[KEY].model = '';
+    if (typeof all[KEY].contentSelector !== 'string') all[KEY].contentSelector = '';
     if (ensureFeedbackLibrary(all[KEY], all[KEY].feedback === DEFAULT_FEEDBACK ? DEFAULT_FEEDBACK_NAME : undefined)) changed = true;
     if (all[KEY].bundledFeedbackVersion !== 2) {
         const entries = all[KEY].feedbackEntries;
@@ -331,6 +334,13 @@ function isIdle(ctx = getContext()) {
 function setStatus(text) {
     status = text;
     ui?.refresh();
+}
+
+function clearPending() {
+    scheduler?.cancel();
+    cycle?.notice?.finish(false);
+    if (cycle) cycle.notice = null;
+    pending = null;
 }
 
 const beginNotice = () => globalThis[Symbol.for('st.generation-notifications.sequence.v1')]?.begin?.() ?? null;
@@ -487,12 +497,14 @@ async function manualRewrite(attempt) {
         }
         reply = refreshed;
     }
+    clearPending();
     if (cycle) cycle.attempted = true;
     void rewrite(reply, false);
 }
 
 async function jump(attempt, target) {
     if (!attempt || running || !isIdle() || !matches(attempt)) return;
+    clearPending();
     try { await jumpVersion(attempt, target); }
     catch (error) { console.error('[Auto Rewrite] Version switch', error); globalThis.toastr?.warning('版本切换未完成，请等保存结束后重试。'); }
     finally { ui?.refresh(); }
@@ -504,6 +516,47 @@ function subscribe(type, handler, first = false) {
     if (first && typeof ctx.eventSource.makeFirst === 'function') ctx.eventSource.makeFirst(type, handler);
     else ctx.eventSource.on(type, handler);
     subscriptions.push([type, handler]);
+}
+
+function queue() {
+    if (!installed || !settings().auto || !pending || running) return;
+    scheduler?.request();
+}
+
+function drainQueue() {
+    if (!installed || !settings().auto || !pending || running) return;
+    const attempt = pending;
+    const ctx = getContext();
+    if (!cycle || cycle.id !== attempt.cycleId || cycle.attempted || !matches(attempt, ctx, false)) {
+        clearPending();
+        setStatus('聊天或回复已变化，已取消本次自动重写');
+        return;
+    }
+    const blocker = rewriteBlocker(ctx);
+    if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
+    if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    // Capture the finalized text after receive/render handlers and MVU's
+    // extra-model parsing, rather than before their status/variable additions.
+    attempt.text = attempt.message.mes;
+    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
+    const config = settings();
+    const skipReason = autoSkipReason(attempt.text, config.cancelRegexes, config.triggerRegexes);
+    if (skipReason) {
+        diag('drainQueue 跳过自动重写', { reason: skipReason, textLength: attempt.text.length,
+            cancelRegexes: config.cancelRegexes.length, triggerRegexes: config.triggerRegexes.length });
+        cycle.attempted = true;
+        clearPending();
+        setStatus(skipReason === 'cancel' ? '命中取消正则，已跳过一次自动重写' : '未命中触发正则，已跳过一次自动重写');
+        return;
+    }
+    cycle.attempted = true;
+    // Transfer notice ownership to the rewrite job before clearing, so the
+    // pending lifecycle never finishes the same notice twice.
+    const notice = cycle.notice;
+    cycle.notice = null;
+    clearPending();
+    diag('drainQueue 启动旧后台重写管线', { key: attempt.key, index: attempt.index, textLength: attempt.text.length });
+    void rewrite(attempt, true, notice);
 }
 
 function sameJob(job) {
@@ -551,10 +604,20 @@ async function rewrite(attempt, automatic = true, notice = null) {
     const { feedback, quickText } = composedQuickFeedback(attempt.key);
     if (!feedback) { notice?.finish(false); setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.openLibrary(); return; }
     if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+    let scope;
+    try { scope = resolveContentScope(attempt.text, settings().contentSelector); }
+    catch (error) {
+        // Never fall back to silently rewriting the full text: abort with a hint.
+        notice?.finish(false);
+        setStatus(error.message);
+        globalThis.toastr?.warning(error.message);
+        ui?.refresh();
+        return;
+    }
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
-        key: attempt.key, index: attempt.index, attempt, source: attempt.message,
+        key: attempt.key, index: attempt.index, attempt, source: attempt.message, scope,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
         cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(), quickUsedText: quickText,
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
@@ -562,7 +625,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
     setStatus('正在准备重写');
     try {
         prepareMvu(job);
-        const instruction = feedback + (job.mvu?.active ? mvuFeedback : '');
+        const instruction = feedback + (job.scope.scoped ? scopeInstruction(job.scope.selector) : '') + (job.mvu?.active ? mvuFeedback : '');
         if (canRewriteInplace()) {
             await prepareInplace(job, instruction);
         } else {
@@ -570,6 +633,9 @@ async function rewrite(attempt, automatic = true, notice = null) {
             job.feedback = message;
             resetMvuFeedback(job);
             markStaging(job);
+            // Scoped rewrites narrow the source to the inner range for the
+            // generation history; the marker persists the full text.
+            if (job.scope.scoped) applyScope(job);
             await ctx.saveChat();
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
             await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SENT, index);
@@ -601,10 +667,15 @@ async function rewrite(attempt, automatic = true, notice = null) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
+            // Restore the full source text before any ownsTail/restore guard runs.
+            revertScope(job.source, job.id);
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
+        // Scoped rewrites return only the inner text; rebuild the full message
+        // once here (a stopped draft was already rebuilt by the stop handler).
+        if (job.scope.scoped && last !== job.stoppedDraft) last.mes = rebuildContentScope(job.scope, last.mes);
         if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
         await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
             : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
@@ -621,6 +692,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
         }
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
+        revertScope(job.source, job.id);
         if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
             // Keep the stopped reply and its recovery receipt if a save/listener
             // fails. A post-processing error must never discard received prose.
@@ -672,11 +744,21 @@ async function interceptAuto(attempt, deliver) {
         diag('interceptAuto 跳过：没有生效的修改意见', { quickLength: quickText.length });
         setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.refresh(); return null;
     }
+    let scope;
+    try { scope = resolveContentScope(attempt.text, config.contentSelector); }
+    catch (error) {
+        // Fail open: the host delivers the untouched first draft.
+        diag('interceptAuto 中止：正文内容选择器无效', { error: error.message });
+        setStatus(error.message);
+        globalThis.toastr?.warning(error.message);
+        ui?.refresh();
+        return null;
+    }
     const ctx = getContext();
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message?.gen_started);
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
-        key: attempt.key, index: attempt.index, attempt, source: attempt.message,
+        key: attempt.key, index: attempt.index, attempt, source: attempt.message, scope,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
         cancelled: false, generating: false, automatic: true, intercept: true,
         abort: new AbortController(), notice: beginNotice(), quickUsedText: quickText,
@@ -713,7 +795,13 @@ async function interceptAuto(attempt, deliver) {
             // skips the quiet GENERATION_ENDED) while it waits on this rewrite;
             // older hosts ignore the option. Race cancellation as host versions
             // do not all wire this signal to fetch.
-            const request = core.Generate('quiet', { quiet_prompt: feedback, signal: job.abort.signal, automatic_trigger: true, preserveGeneration: true });
+            // In scoped mode the draft stub never enters the chat, so the inner
+            // text must ride along with the quiet prompt explicitly; the full
+            // draft is never sent as the text to rewrite.
+            const quietPrompt = job.scope.scoped
+                ? `${feedback}${scopeInstruction(job.scope.selector)}\n\n【待重写正文】\n${job.scope.inner}`
+                : feedback;
+            const request = core.Generate('quiet', { quiet_prompt: quietPrompt, signal: job.abort.signal, automatic_trigger: true, preserveGeneration: true });
             text = await Promise.race([request, job.cancelPromise]);
         } finally {
             job.generationFinished = true;
@@ -721,6 +809,9 @@ async function interceptAuto(attempt, deliver) {
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         const finalText = String(text ?? '').trim();
         if (!finalText || finalText === '...') throw new Error('未收到可用的重写正文');
+        // Rebuild the full text once, after validation and before delivery;
+        // job.attempt.text keeps the complete first draft for the swipe.
+        const deliveredText = job.scope.scoped ? rebuildContentScope(job.scope, finalText) : finalText;
         job.timing.finishedAt ??= Date.now();
         setStatus('正在保存重写稿');
         // Explicit "generation returned" node: separates request/generation
@@ -732,7 +823,7 @@ async function interceptAuto(attempt, deliver) {
             sourceIntact: getContext().chat[job.index] === job.source,
             sourceMesMatches: job.source?.mes === job.attempt.text,
             sourceSwipeMatches: (job.source?.swipe_id ?? 0) === job.attempt.swipeId });
-        outcome = deliver(job, finalText, ctx) ?? null;
+        outcome = deliver(job, deliveredText, ctx) ?? null;
         job.completed = true;
         clearUsedQuickDraft(job);
         setStatus('重写已完成，原稿已保存为上一版');
@@ -763,10 +854,11 @@ async function interceptAuto(attempt, deliver) {
     return outcome;
 }
 
-// Legacy automatic path (hosts without registerResponseInterceptor): the first
-// draft is held inside the MESSAGE_RECEIVED listener (makeFirst) while the
-// quiet rewrite runs; on success the draft is replaced in place before the
-// same event reaches any other listener.
+// Unused compatibility code: the former MESSAGE_RECEIVED pre-intercept held the
+// event while the quiet rewrite ran, which broke commit guards whenever other
+// listeners (MVU, prompt templates) touched the draft during that hold. Hosts
+// without registerResponseInterceptor now use the legacy background rewrite
+// pipeline (pending + scheduler in MESSAGE_RECEIVED/drainQueue) instead.
 async function interceptAutoLegacy(attempt) {
     await interceptAuto(attempt, (job, finalText, ctx) => {
         commitIntercept(job, finalText);
@@ -862,11 +954,11 @@ async function hostIntercept({ type, getMessage, signal } = {}) {
 
 // Optional patched-host hook: when the host exposes a pre-delivery response
 // interceptor, the automatic path runs there (with streaming disabled for the
-// round) and the legacy MESSAGE_RECEIVED intercept stays unused. Hosts without
-// the API keep the legacy behavior.
+// round). Hosts without the API use the legacy background rewrite pipeline
+// (pending + scheduler after the host finishes its own wrap-up).
 function registerHostInterceptor() {
     if (typeof core.registerResponseInterceptor !== 'function') {
-        diag('宿主无 registerResponseInterceptor API，自动重写走 legacy MESSAGE_RECEIVED 路径');
+        diag('宿主无 registerResponseInterceptor API，自动重写走旧后台重写管线');
         return;
     }
     try {
@@ -896,6 +988,7 @@ export function enable() {
     if (installed) return;
     globalThis[RUNTIME]?.disable?.();
     installed = true;
+    scheduler = createBackgroundScheduler(drainQueue);
     globalThis[RUNTIME] = { disable };
     const { eventTypes: events } = getContext();
     ui = createRewriteUI({ getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onJump: jump,
@@ -908,6 +1001,7 @@ export function enable() {
         onMutation: () => markStaging(running),
         onAuto: value => {
             settings().auto = value; getContext().saveSettingsDebounced();
+            if (!value) clearPending();
             if (!running) setStatus(value ? '等待下一次生成' : '自动重写已关闭');
         },
         onQuickChange: updateQuickDraft,
@@ -960,28 +1054,32 @@ export function enable() {
             }
             return;
         }
+        clearPending();
         cycle = { id: ++sequence, key: chatKey(), attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()) };
         diag('GENERATION_STARTED 建立 cycle', { id: cycle.id, key: cycle.key, eligible: cycle.eligible, type });
         ui?.refresh();
     });
-    subscribe(events.MESSAGE_RECEIVED, async (id, type) => {
+    subscribe(events.MESSAGE_RECEIVED, (id, type) => {
         if (running?.generating && !running.generationFinished && !running.stopRequested
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
-            && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
+            // Scoped rewrites narrow the source to the inner range while
+            // generating; allow exactly that persisted swap state here.
+            && (running.inplace ? ownsInplace(running) : ownsTail(running, getContext(), true))) {
             running.replyReceived = true;
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
         }
         markStaging(running); ui?.refresh();
         // With the host pre-delivery hook registered the automatic intercept
-        // runs there instead; this legacy path only serves older hosts.
+        // runs there instead; this legacy background pipeline only serves
+        // hosts without registerResponseInterceptor.
         const auto = Boolean(settings().auto);
         const eligible = Boolean(cycle?.eligible);
         const attempted = Boolean(cycle?.attempted);
         diag('MESSAGE_RECEIVED', { id, type, hostUnregister: Boolean(hostUnregister),
             running: Boolean(running), auto, eligible, attempted });
         if (hostUnregister || running || !auto || !eligible || attempted || type === 'first_message') {
-            diag('MESSAGE_RECEIVED 跳过：legacy gate', { hostUnregister: Boolean(hostUnregister),
+            diag('MESSAGE_RECEIVED 跳过：自动重写门控', { hostUnregister: Boolean(hostUnregister),
                 running: Boolean(running), auto, eligible, attempted, firstMessage: type === 'first_message' });
             return;
         }
@@ -1001,18 +1099,26 @@ export function enable() {
                 textLength: typeof text === 'string' ? text.length : null });
             return;
         }
-        cycle.attempted = true;
-        diag('MESSAGE_RECEIVED 触发 legacy 自动重写', { id, type, textLength: text.length });
-        // Hold the first draft inside this listener: the host serially awaits
-        // listeners, so later ones (and the host's own render/save) only run
-        // after the intercept settles and can only see the final text.
-        await interceptAutoLegacy({ key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 });
-    }, true);
-    // Never hold GENERATION_ENDED: a host may await it inside the quiet request,
-    // while the rewrite can only finish after that request returns.
+        // Never hold this event: register the pending attempt and let the
+        // scheduler drain it after the host, MVU and other listeners finish
+        // their own wrap-up of the first draft.
+        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
+        cycle.notice ??= beginNotice();
+        diag('MESSAGE_RECEIVED 登记待自动重写（旧后台重写管线）', { id, type, textLength: text.length });
+        queue();
+    });
     subscribe(events.GENERATION_ENDED, () => {
         if (!running) mvuReadyAt = Date.now() + 3100;
-        ui?.refresh();
+        ui?.refresh(); queue();
+    });
+    subscribe('generation-notifications:finished', queue);
+    subscribe(events.MESSAGE_EDITED, id => {
+        // Automatic finalization may accept MVU's programmatic text additions,
+        // but an explicit user edit still cancels the queued rewrite.
+        if (pending && Number(id) === pending.index) {
+            clearPending();
+            setStatus('回复已编辑，已取消本次自动重写');
+        }
     });
     subscribe(events.MESSAGE_SWIPED, async id => {
         const ctx = getContext();
@@ -1023,7 +1129,7 @@ export function enable() {
         // Tavern Helper emits this shared event for its own requests, including
         // MVU extra analysis. Only a native chat stop should cancel the rewrite.
         if (typeof generationId === 'string' && generationId) return;
-        cycle = null;
+        clearPending(); cycle = null;
         const job = running;
         if (job?.intercept) {
             if (!job.cancelled) {
@@ -1036,6 +1142,9 @@ export function enable() {
             setStatus('已停止自动重写，初版将正常交付');
             return;
         }
+        // A scoped background rewrite temporarily narrows source.mes; restore
+        // the full text before the ownsTail-based stopped-draft detection.
+        if (job && !job.inplace) revertScope(job.source, job.id);
         if (job && !job.cancelled) {
             const draft = stoppedReply(job);
             job.timing.finishedAt ??= Date.now();
@@ -1044,6 +1153,9 @@ export function enable() {
                 if (draft && !job.settled) {
                     job.stoppedIndex = getContext().chat.indexOf(draft);
                     job.stoppedDraft = structuredClone(draft);
+                    // Persist the stopped draft as full text so crash recovery
+                    // never commits only the inner range.
+                    if (job.scope?.scoped) job.stoppedDraft.mes = rebuildContentScope(job.scope, job.stoppedDraft.mes);
                     if (job.inplace) rememberStoppedInplace(job);
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
@@ -1057,6 +1169,7 @@ export function enable() {
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
         events.CONNECTION_PROFILE_LOADED]) subscribe(type, () => {
         diag('上下文事件，清空 cycle', { event: type, hadCycle: Boolean(cycle), running: Boolean(running) });
+        clearPending();
         cycle = null;
         if (running) {
             running.cancelled = true;
@@ -1107,15 +1220,17 @@ export function enable() {
 function resumeBackgroundWork() {
     if (!installed) return;
     ui?.sync(); ui?.refresh();
+    queue();
     if (!document.hidden) void recoverInterrupted();
 }
 
 export function disable() {
     installed = false;
-    cycle = null;
+    clearPending(); cycle = null;
     try { hostUnregister?.(); }
     catch (error) { console.error('[Auto Rewrite] Host interceptor removal', error); }
     hostUnregister = null;
+    scheduler?.dispose(); scheduler = null;
     disposeBackgroundDelays();
     document.removeEventListener('visibilitychange', resumeBackgroundWork);
     window.removeEventListener('pageshow', resumeBackgroundWork);
